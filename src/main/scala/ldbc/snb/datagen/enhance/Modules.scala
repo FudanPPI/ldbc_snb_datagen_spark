@@ -41,50 +41,70 @@ object IdRemap extends Logging {
   def transform(g: RawGraph, cfg: EnhanceConfig): RawGraph =
     cfg.remapEnabled.fork.foldLeft(g)((g, _) => {
       val ctx = ctxOf(cfg)
-      log.info(s"enhance.IdRemap: bijective person id remap numPersons=${ctx.n} numBits=${ctx.numBits} " +
-        s"K=${ctx.k} hot band [0,${ctx.m})")
+      entity(g, "Person") match {
+        case None => g
+        case Some((_, personDf)) =>
+          // materialise once: every entity below re-uses the same broadcast mapping
+          val mapping = buildMapping(personDf, ctx)
+            .persist(org.apache.spark.storage.StorageLevel.MEMORY_AND_DISK)
+          mapping.count()
+          log.info(s"enhance.IdRemap: dense-rank bijective remap numPersons=${ctx.n} " +
+            s"numBits=${ctx.numBits} K=${ctx.k} hot band [0,${ctx.m})")
 
-      val updates = g.entities.map { case (tpe, df) =>
-        PersonFkCols.get(tpe.toString).fold(tpe -> df) { cols =>
-          tpe -> remapCols(df, cols, ctx, sortPair = tpe.toString == Knows)
-        }
+          val updates = g.entities.map { case (tpe, df) =>
+            PersonFkCols.get(tpe.toString).fold(tpe -> df) { cols =>
+              tpe -> remapCols(df, cols, mapping, sortPair = tpe.toString == Knows)
+            }
+          }
+          replaceAll(g, updates.toSeq)
       }
-      replaceAll(g, updates.toSeq)
     })
 
   /**
-    * Deterministic bijective remap of a person id column.
+    * Builds an old-id -> new-id mapping from the Person table itself.
     *
-    * Person ids are SN.formId(SN.composeId(seq, creationDate), blockId):
-    *   id = ((bucket<<36 | seq) >> 20 << (20+numBits)) | (blockId << 20) | (low 20 bits)
-    * with seq dense in [0, numPersons), bucket derived from creationDate and
-    * numBits = ceil(log2(ceil(numPersons/blockSize))). The remap acts on seq:
-    *   hot  (seq % K == 0): seq/K                -- dense into hot band [0, M), M = ceil(N/K)
-    *   cold:                M + seq - ceil(seq/K) -- into [M, N)
-    * Hot people additionally get bucket=0 and blockId=0, which collapses their id to
-    * the bare seq (a contiguous band starting at 0); cold people keep their original
-    * bucket/blockId so their id structure is preserved. Pure bit expressions:
-    * no shuffle, no join, no window.
+    * `extractSeq()` returns the packed (bucket, seq) pair of an SN.formId id, which is
+    * NOT a dense person index: at SF1000 it spans ~6.4e10 and different buckets can
+    * share the same seq. The previous implementation assumed denseness and therefore
+    * produced duplicate person ids and a sparse hot band, leaving the synthetic
+    * references created by TopologySkew (which sample `hashMod(...)(m)` in `[0, m)`)
+    * pointing at nonexistent people.
+    *
+    * Here the dense index is derived from the actual rows: rank persons by id
+    * (`row_number`), map every K-th person (idx % K == 0) onto the contiguous band
+    * `[0, m)` and the rest onto `[m, n)`. The mapping is a true bijection, so person
+    * ids are unique and every id in `[0, m)` is a real hot person.
     */
-  private[enhance] def remapPersonId(idCol: Column, ctx: RemapCtx): Column = {
-    val k = ctx.k; val m = ctx.m; val numBits = ctx.numBits
-    val mask20    = lit(0xFFFFFL)
-    val maskSeq   = lit((1L << 36) - 1)
+  private def buildMapping(person: DataFrame, ctx: RemapCtx): DataFrame = {
+    import org.apache.spark.sql.expressions.Window
+    val k = ctx.k
+    val m = ctx.m
+    val numBits = ctx.numBits
+    val mask20 = lit(0xFFFFFL)
+    val maskSeq = lit((1L << 36) - 1)
     val maskBlock = lit((1L << numBits) - 1)
-    val low20   = idCol.bitwiseAND(mask20)
-    val blockId = shiftrightunsigned(idCol, 20).bitwiseAND(maskBlock)
-    val mid     = shiftleft(shiftrightunsigned(idCol, 20 + numBits.toInt), 20).bitwiseOR(low20)
-    val seq     = mid.bitwiseAND(maskSeq)
-    val bucket  = shiftrightunsigned(mid, 36)
-    val isHot   = seq % lit(k) === lit(0)
-    val newSeq  = when(isHot, floor(seq / lit(k)))
-      .otherwise(lit(m) + seq - floor((seq + lit(k - 1)) / lit(k)))
-    val newBucket  = when(isHot, lit(0L)).otherwise(bucket)
-    val newBlockId = when(isHot, lit(0L)).otherwise(blockId)
-    val newMid = shiftleft(newBucket, 36).bitwiseOR(newSeq)
-    shiftleft(shiftrightunsigned(newMid, 20), (20 + numBits).toInt)
-      .bitwiseOR(shiftleft(newBlockId, 20))
-      .bitwiseOR(newMid.bitwiseAND(mask20))
+
+    val ranked = person.select(col("id").cast("long").as("oldId"))
+      .withColumn("idx", row_number().over(Window.orderBy(col("oldId"))) - lit(1L))
+
+    val low20 = col("oldId").bitwiseAND(mask20)
+    val mid = shiftleft(shiftrightunsigned(col("oldId"), 20 + numBits.toInt), 20)
+      .bitwiseOR(low20).bitwiseAND(maskSeq)
+    val bucket = shiftrightunsigned(mid, 36)
+    val blockId = shiftrightunsigned(col("oldId"), 20).bitwiseAND(maskBlock)
+
+    val isHot = col("idx") % lit(k) === lit(0)
+    // hot: dense rank inside [0, m); cold: dense rank inside [m, n)
+    val newSeq = when(isHot, (col("idx") / lit(k)).cast("long"))
+      .otherwise(lit(m) + col("idx") - ((col("idx") + lit(k - 1)) / lit(k)).cast("long"))
+
+    // hot ids collapse to the bare seq; cold ids keep their bucket/block structure
+    val coldMid = shiftleft(bucket, 36).bitwiseOR(newSeq)
+    val coldId = shiftleft(shiftrightunsigned(coldMid, 20), (20 + numBits).toInt)
+      .bitwiseOR(shiftleft(blockId, 20))
+      .bitwiseOR(coldMid.bitwiseAND(mask20))
+
+    ranked.select(col("oldId"), when(isHot, newSeq).otherwise(coldId).as("newId"))
   }
 
   /** Extracts the dense seq segment (36 bits) from an SN.formId packed id (same layout for all entities). */
@@ -93,30 +113,33 @@ object IdRemap extends Logging {
       .bitwiseOR(idCol.bitwiseAND(lit(0xFFFFFL)))
       .bitwiseAND(lit((1L << 36) - 1))
 
-  private def remapCols(df: DataFrame, cols: Seq[String], ctx: RemapCtx, sortPair: Boolean): DataFrame = {
-    // In-place projection: replace each person-FK column by its remapped expression.
-    // (Selecting the new column under the same name and dropping the old one would
-    // drop both, as Spark columns are multi-set by name.)
-    val remapSet = cols.toSet
-    val exprs: Seq[Column] =
-      if (sortPair) {
-        // Knows is stored undirected with Person1Id <= Person2Id; the remap is not
-        // monotonic, so re-normalise the pair to preserve that invariant downstream.
-        val Seq(c1n, c2n) = cols
-        val c1 = remapPersonId(col(c1n), ctx)
-        val c2 = remapPersonId(col(c2n), ctx)
-        df.columns.map {
-          case `c1n` => least(c1, c2).as(c1n)
-          case `c2n` => greatest(c1, c2).as(c2n)
-          case other => col(other)
-        }
-      } else {
-        df.columns.map {
-          case c if remapSet(c) => remapPersonId(col(c), ctx).as(c)
-          case other            => col(other)
-        }
+  private def remapCols(df: DataFrame,
+                        cols: Seq[String],
+                        mapping: DataFrame,
+                        sortPair: Boolean): DataFrame = {
+    // Broadcast the (small) mapping and replace each person-FK column *in place*.
+    // The join adds helper columns, so the final projection is rebuilt in the
+    // original column order: the CSV schema must not change.
+    val colIndex = cols.zipWithIndex.toMap
+    var joined = df
+    cols.zipWithIndex.foreach { case (c, i) =>
+      val m = mapping.select(col("oldId").as(s"__oldId$i"), col("newId").as(s"__newId$i"))
+      joined = joined.join(broadcast(m), joined(c).cast("long") === m(s"__oldId$i"), "left")
+    }
+    val projected = joined.select(df.columns.map { c =>
+      colIndex.get(c) match {
+        case Some(i) => coalesce(col(s"__newId$i"), col(c).cast("long")).as(c)
+        case None    => col(c)
       }
-    df.select(exprs: _*)
+    }: _*)
+    if (sortPair) {
+      val Seq(c1n, c2n) = cols
+      projected.select(projected.columns.map {
+        case `c1n` => least(col(c1n), col(c2n)).as(c1n)
+        case `c2n` => greatest(col(c1n), col(c2n)).as(c2n)
+        case other => col(other)
+      }: _*)
+    } else projected
   }
 }
 
@@ -251,7 +274,11 @@ object TopologySkew extends Logging {
         (col("pcd") + Hashes.hashMod(col("postId"), col("j"), lit("rpcd"), lit(cfg.salt))(86400000L)).as("creationDate"),
         col("pdd").as("deletionDate"),
         lit(false).as("explicitlyDeleted"),
-        (lit(replyBase) + shiftleft(IdRemap.extractSeq(col("postId"), ctx), 20).bitwiseOR(col("j"))).as("id"),
+        // reply id layout: bucket 254 (bits 56-63) | seq (bits 6-35) | j (bits 0-5)
+        // seq truncated to 30 bits covers up to 1.07B posts; j shifted down from 20 to 6 bits
+        // because hotmsg.replies <= 50 fits in 6 bits (2^6=64). The old layout (seq<<20|j)
+        // overflowed the 2^36 reserved band at SF1000 (Post seq ~550M, 33.8x band width).
+        (lit(replyBase) + shiftleft(IdRemap.extractSeq(col("postId"), ctx).bitwiseAND(lit((1L << 30) - 1L)), 6).bitwiseOR(col("j").cast("long"))).as("id"),
         lit("10.0.0.1").as("locationIP"),
         lit("Chrome").as("browserUsed"),
         concat(lit("hot reply "), col("j")).as("content"),

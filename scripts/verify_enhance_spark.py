@@ -69,6 +69,8 @@ def main():
     NUMPERSONS = n_person - RESERVE_TOTAL
     M = (NUMPERSONS + 19) // 20
     print(f"rows: person={n_person} (native={NUMPERSONS}, hot band M={M})")
+    n_uniq = person.select("id").distinct().count()
+    check(n_uniq == n_person, f"Person ids unique ({n_person - n_uniq} duplicate rows)")
 
     post = table("dynamic", "Post")
     com = table("dynamic", "Comment")
@@ -124,6 +126,10 @@ def main():
     n_reply = com.where((F.col("id") >= RESERVE254) &
                         (F.col("id") < RESERVE255)).count()
     check(n_reply > 0, f"hot-message reply comments present ({n_reply})")
+    n_reply_uniq = (com.where((F.col("id") >= RESERVE254) & (F.col("id") < RESERVE255))
+                    .select("id").distinct().count())
+    check(n_reply_uniq == n_reply,
+          f"reply comment ids unique ({n_reply - n_reply_uniq} duplicates)")
 
     p_end0 = post.select(F.max("dd")).collect()[0][0]
     start = p_end0 - RECENT_SPAN_MS - 86400000

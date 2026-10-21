@@ -41,8 +41,8 @@ export JAVA_HOME PATH="$JAVA_HOME/bin:$PATH"
 
 NATIVE_OUT="$ROOT/native"
 ENH_OUT="$ROOT/enhanced"
-LOG_P1="/tmp/sf1000-phase1.log"
-LOG_P2="/tmp/sf1000-phase2.log"
+LOG_P1=${LOG_P1:-/tmp/sf1000-phase1.log}
+LOG_P2=${LOG_P2:-/tmp/sf1000-phase2.log}
 
 [[ -d $ROOT ]] || mkdir -p "$ROOT"
 [[ -d $SPARK_HOME ]] || { echo "SPARK_HOME not found: $SPARK_HOME" >&2; exit 1; }
