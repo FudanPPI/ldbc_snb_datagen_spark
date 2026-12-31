@@ -161,7 +161,7 @@ def style_paragraphs(docx):
                 WD_ALIGN_PARAGRAPH.LEFT, 1.15, 0, 6, 3, True)
         elif re.match(r'^(耿子端|Ziduan GENG)', t):
             fmt(p, 12, '华文楷体', 'Times New Roman', True, WD_ALIGN_PARAGRAPH.CENTER, 1.15, 0, 0, 6)
-        elif re.match(r'^1\. (复旦大学|Fudan)', t) or t.startswith('* 论文通信作者') or t.startswith('*Email:'):
+        elif re.match(r'^\d\. (复旦大学|Fudan|Institute|School|College)', t) or t.startswith('* 论文通信作者') or t.startswith('*Email:'):
             fmt(p, 10.5, '华文楷体', 'Times New Roman', False, WD_ALIGN_PARAGRAPH.CENTER, 1.15, 0, 0, 6)
         elif t.startswith('摘要：') or t.startswith('关键词：'):
             fmt(p, 10.5, '华文楷体', 'Times New Roman', None, WD_ALIGN_PARAGRAPH.JUSTIFY, 1.15, 0, 3, 3)
