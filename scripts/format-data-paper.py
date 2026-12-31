@@ -143,16 +143,18 @@ def fmt(p, size, ea='宋体', latin='Times New Roman', bold=None, align=None,
 
 def style_paragraphs(docx):
     d = Document(docx)
+    seen_title = False
     for p in d.paragraphs:
         t = p.text.strip()
         if not t:
             continue
         st = p.style.name
-        if t.startswith('标准 LDBC SNB'):
-            # 数据集标题：16pt 黑体加粗居中，正文样式（不进大纲）
+        if not seen_title:
+            # 数据集标题（首段）：16pt 黑体加粗居中，正文样式（不进大纲）
+            seen_title = True
             fmt(p, 16, '黑体', 'Times New Roman', True, WD_ALIGN_PARAGRAPH.CENTER, 1.15, 0, 6, 6)
             p.style = d.styles['Normal']
-        elif t.startswith('A Skew-Enhanced'):
+        elif t.startswith('A dataset of'):
             fmt(p, 16, 'Times New Roman', 'Times New Roman', True, WD_ALIGN_PARAGRAPH.CENTER, 1.15, 0, 6, 6)
         elif st in HEADING_PT:
             fmt(p, HEADING_PT[st], '宋体', 'Times New Roman', True,
